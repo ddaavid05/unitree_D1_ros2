@@ -1,0 +1,7 @@
+<launch>
+
+  <node pkg="unitree_d1_driver" exec="driver" output="screen" />
+
+  <node pkg="unitree_d1_controller" exec="controller" output="screen" />
+  
+</launch>
