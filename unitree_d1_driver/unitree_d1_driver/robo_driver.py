@@ -1,61 +1,63 @@
 #!/usr/bin/env python
 # coding:utf-8
 """
+机械臂驱动节点
 Robot arm driver node
 """
 import rclpy
 from rclpy.node import Node
-from unitree_d1_interfaces.srv import ReadData, WriteData
-from unitree_d1_interfaces.msg import SetAngle
+from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from robo_interfaces.srv import ReadData, WriteData
+from robo_interfaces.msg import SetAngle
 import struct
 from sensor_msgs.msg import JointState
 import math
 import fashionstar_uart_sdk as uservo
 import time
 import serial
-import traceback
+import threading
 
+ROBO_DRIVER_NODE = "robo_driver_node"  # 驱动节点名称 / driver node name
+ROBO_SET_ANGLE_SUBSCRIBER = "set_angle_topic"  # 设置角度话题 / topic for setting angles
 
-ROBO_DRIVER_NODE = "robo_driver_node"  # driver node name
-ROBO_SET_ANGLE_SUBSCRIBER = "set_angle_topic"  # topic for setting angles
-
-# PORT_NAME: /dev/ttyUSB0
+# PORT_NAME: 设置舵机串口号，默认使用/dev/ttyUSB0，当需要在同一个设备上使用多个机械臂时，需要修改该参数
 # Port name: Serial port for servos, default "/dev/ttyUSB0", change when using multiple arms
 # Whether to check servo angle on power-up, default True to ensure consistent init
-SERVO_PORT_NAME = "/dev/ttyUSB0"  # Servo serial port <<< modify to actual port name
-SERVO_BAUDRATE = 115200  # Servo communication baud rate
+SERVO_PORT_NAME = "/dev/ttyUSB0"  # 舵机串口号 <<< 修改为实际串口号
+                                # Servo serial port <<< modify to actual port name
+SERVO_BAUDRATE = 115200  # 舵机的波特率 / Servo communication baud rate
 servo_ids = list()
 
 """
+舵机转手臂控制通用类
 Universal class for servo-to-arm control
 """
 
 class uservo_ex:
     JOINT_ = [
-        "Joint1",
-        "Joint2",
-        "Joint3",
-        "Joint4",
-        "Joint5",
-        "Joint6",
-        "Joint7_1",
+        "joint1",
+        "joint2",
+        "joint3",
+        "joint4",
+        "joint5",
+        "joint6",
+        "joint7_left",
     ]
     ROBO_TYPE_INDEX_JOINT = {
         value: index for index, value in enumerate(JOINT_)
     }
     SRV_NUM =7
 
-    SIGN = [-1, 1, 1, -1, 1, 1, 1] # Joint direction sign
 
-
-    # Parameters:
+    # 参数 / Parameters:
     def __init__(self,robo_type,log = None):
         self.ROBO_TYPE = robo_type
         self.INDEX_JOINT_ = {value: index for index, value in enumerate(self.JOINT_)}
         self.log = log
-        # Initialize serial port
+        # 初始化串口 / Initialize serial port
         try:
-            self.uart = serial.Serial(port=SERVO_PORT_NAME,baudrate=SERVO_BAUDRATE,parity=serial.PARITY_NONE,stopbits=1,bytesize=8,timeout=0.05)
+            self.uart = serial.Serial(port=SERVO_PORT_NAME,baudrate=SERVO_BAUDRATE,parity=serial.PARITY_NONE,stopbits=1,bytesize=8,timeout=0.02)
         except serial.SerialException as e:
             if self.log != None:
                 self.log.error(f"{e}")
@@ -68,34 +70,31 @@ class uservo_ex:
         self.servo_ids = [0,1,2,3,4,5,6]
         self.ZERO_ANGLE = [0 for _ in range(self.SRV_NUM)]
         self.ZERO_ANGLE[6] = 500
-        self.reset_multi_turn_angle(0xff)
+        # self.reset_multi_turn_angle(0xff)
         time.sleep(0.1)
 
-    # Convert degrees to radians
+        # register / verify servos
+        for sid in self.servo_ids:
+            ok = self.uservo.ping(sid)
+            if self.log is not None:
+                self.log.info(f"servo {sid} ping={ok}")
+            time.sleep(0.01)
+
+    # 将角度转为弧度 / Convert degrees to radians
     @classmethod
     def degrees_to_radians(cls, degrees):
+        if degrees is None:
+            return None
         radians = degrees * (math.pi / 180)
         return radians
 
-    # Convert degrees to meters
+    # 将角度转为米 / Convert degrees back to meters
     @classmethod
     def degrees_to_meters(cls, degrees):
         meters = (degrees / 100) * 0.032
         return meters
-    
-    # Mirror angles
-    @classmethod
-    def joint_deg_to_servo_deg(cls, sid: int, joint_deg: float) -> float:
-        """ROS joint fok -> hardver szervó fok"""
-        return cls.SIGN[sid] * joint_deg
 
-    # Mirror angles
-    @classmethod
-    def servo_deg_to_joint_deg(cls, sid: int, servo_deg: float) -> float:
-        """hardver szervó fok -> ROS joint fok"""
-        return cls.SIGN[sid] * servo_deg
-
-    # Convert servo angle to joint state
+    # 将舵机角度转换为关节位置 / Servo angle to joint state mapping
     @classmethod
     def servoangle2jointstate(cls, servo_id, servo_angle):
         if servo_id in range(6):
@@ -103,105 +102,126 @@ class uservo_ex:
         elif servo_id == 6:
             return cls.degrees_to_meters(servo_angle-100)
 
-    def _raw_write(self, cmd, payload=b""):
-        frame = bytearray([0x12, 0x4c, cmd, len(payload)]) + payload
-        frame.append(sum(frame) & 0xFF)
-        self.uart.write(frame)
-
+    # 设置角度（指定转速） / Send angle commands with specified speed
     def set_angle_by_interval(self, size, command_data_list):
-        # command_data_list elemei már pont a 0x0e payloadok: struct.pack("<BlLHHH", ...)
-        for payload in command_data_list[:size]:
-            self._raw_write(0x0e, payload)   # multi-turn set-by-interval
-        self.uart.flush()
+        self.uservo.send_sync_multiturnanglebyinterval(
+            self.uservo.CODE_SET_SERVO_ANGLE_MTURN_BY_INTERVAL,
+            size, command_data_list
+        )
 
-    # Send angle commands with specified speed
-    # def set_angle_by_interval(self, size, command_data_list):
-    #     self.uservo.send_sync_multiturnanglebyinterval(
-    #         self.uservo.CODE_SET_SERVO_ANGLE_MTURN_BY_INTERVAL,
-    #         size, command_data_list
-    #     )
-
-    # Query current servo angle
+    # 查询角度 / Query current servo angle
     def query_servo_current_angle(self, servo_id):
         if servo_id in self.uservo.servos:
             return self.uservo.query_servo_angle(servo_id)
 
-    # Disable servo torque
+    # 失能舵机 / Disable servo torque
     def disable_torque(self, servo_id):
         self.servo_stop(servo_id)
 
-    # Reset multi-turn count for a single servo
+    # 重设指定舵机多圈圈数 / Reset multi-turn count for a single servo
     def reset_multi_turn_angle(self, servo_id):
         self.uservo.disable_torque(servo_id)
         time.sleep(0.05)
         self.uservo.reset_multi_turn_angle(servo_id)
 
-    # Stop servo and release torque lock
+    # 停止并释放锁力 / Stop servo and release torque lock
     def servo_stop(self, servo_id, mode=2, power=500):
         self.uservo.stop_on_control_mode(servo_id, mode, power)
-
-    def _raw_read_frame(self, timeout=0.03):
-        t0 = time.time()
-        buf = bytearray()
-        while time.time() - t0 < timeout:
-            buf += self.uart.read(256)
-            i = buf.find(b"\x05\x1c")
-            if i >= 0 and len(buf) >= i + 4:
-                cmd = buf[i+2]
-                n   = buf[i+3]
-                if len(buf) >= i + 4 + n + 1:
-                    data = bytes(buf[i+4:i+4+n])
-                    return cmd, data
-        return None
-    
-    def read_mturn_angle_deg(self, servo_id: int):
-        # 0x10: multi-turn angle read
-        self._raw_write(0x10, bytes([servo_id]))
-        r = self._raw_read_frame()
-        if not r:
-            return None
-        cmd, data = r
-        if cmd != 0x10 or len(data) < 5 or data[0] != servo_id:
-            return None
-        ang_01 = int.from_bytes(data[1:5], "little", signed=True)  # 0.1°
-        return ang_01 / 10.0  # degree
-
 
 
 class Arm_control(Node):
 
     def __init__(self):
         super().__init__(ROBO_DRIVER_NODE)
+
         self.declare_parameter("robo_type", "robo")
+        self.declare_parameter("lock", "enable")
 
-        self.declare_parameter('lock', 'enable')
+        self.robo_type = self.get_parameter("robo_type").get_parameter_value().string_value
+        self.lock = self.get_parameter("lock").get_parameter_value().string_value
 
-        self.robo_type = (self.get_parameter("robo_type").get_parameter_value().string_value)
-        self.lock = (self.get_parameter("lock").get_parameter_value().string_value)
-
+        # --- HW init ---
         try:
-            self.Servo = uservo_ex(self.robo_type,log = self.get_logger())
+            self.Servo = uservo_ex(self.robo_type, log=self.get_logger())
         except ValueError as e:
             raise
-        self.target_angle = self.Servo.ZERO_ANGLE
-        # self.target_angle initial target angle list
-        self.interval = [1500 for _ in range(self.Servo.SRV_NUM)]
-        self.current_angle = [0.0 for _ in range(self.Servo.SRV_NUM)]
-        if(self.lock == "enable"):
-            self.arm_move_by_time()
-        else:
-            self.Servo.disable_torque(0xff)
 
-        # Create publisher for joint_states topic
-        self.joint_states_publisher = self.create_publisher(
-            JointState, "joint_states", 10
-        )
-        # Create subscription for SetAngle commands
+        # --- internal state (degrees in servo-space!) ---
+        n = self.Servo.SRV_NUM
+        self.current_angle = [0.0] * n   # last measured servo angle (deg / special for gripper)
+        self.target_deg    = [0.0] * n   # latest commanded target (deg)
+        self.cmd_deg       = [0.0] * n   # filtered/smoothed command we actually send (deg)
+        self.seg_ms        = [800] * n   # optional: last requested segment time (ms)
+
+        self.meas_angle = self.current_angle[:]      # measurement (query updates)
+        self.est_angle  = self.cmd_deg[:]            # estimation (control updates)
+
+        # --- read initial pose and HOLD it (NO ZERO!) ---
+        for sid in self.Servo.servo_ids:
+            a = None
+            try:
+                a = self.Servo.uservo.query_servo_angle(sid)
+            except Exception as e:
+                self.get_logger().warn(f"init query_servo_angle failed on {sid}: {e}")
+
+            if a is None:
+                a = 0.0
+
+            a = float(a)
+            self.current_angle[sid] = a
+            self.target_deg[sid] = a
+            self.cmd_deg[sid] = a
+
+            self.meas_angle[sid] = a
+            self.est_angle[sid]  = a
+
+        # "lock/enable" behavior
+        # I recommend: keep torque ON by default (do nothing), and only disable if lock != enable.
+        # if self.lock != "enable":
+        #     try:
+        #         self.Servo.disable_torque(0xff)
+        #     except Exception as e:
+        #         self.get_logger().warn(f"disable_torque failed: {e}")
+
+        # --- ROS interfaces ---
+        self.rx_cb  = ReentrantCallbackGroup()          # /set_angle_topic -> only memory writing
+        self.io_cb  = MutuallyExclusiveCallbackGroup()  # UART write+read 
+        self.pub_cb = ReentrantCallbackGroup()          # joint_states publish (without UART)
+
+        self.io_lock = threading.Lock()
+        # self.state_lock = threading.Lock()
+
+
+        self.joint_states_publisher = self.create_publisher(JointState, "joint_states", 10)
+
         self.angle_subscribers = self.create_subscription(
-            SetAngle, ROBO_SET_ANGLE_SUBSCRIBER, self.set_angle_callback, 10
+            SetAngle, ROBO_SET_ANGLE_SUBSCRIBER, self.set_angle_callback, 10, callback_group=self.rx_cb
         )
-        self.timer2 = self.create_timer(0.1, self.timer_callback)
-        self.get_logger().info(f"Initialization complete")
+
+        # control loop (WRITE) – follow MoveIt trajectory
+        self.control_hz = 60.0
+        self.timer_ctrl = self.create_timer(1.0 / self.control_hz, self.control_step, callback_group=self.rx_cb)
+
+        # servo state polling (READ) – round-robin, 1 servo / tick
+        self._qid = 0
+        self.query_per_tick = 2 
+
+        # joint_states publish – from cache, without UART
+        self.pub_hz = 10.0
+        self.timer_pub = self.create_timer(1.0 / self.pub_hz, self.publish_joint_states, callback_group=self.pub_cb)
+
+        self.send_hz = 20.0                      
+        self.fixed_interval_ms = 100            
+        self.timer_send = self.create_timer(1.0/self.send_hz, self.send_step, callback_group=self.io_cb)
+
+        self.target_filt = self.target_deg.copy() 
+        self.last_sent_deg = self.cmd_deg.copy()   
+
+        for sid in self.Servo.servo_ids[:6]:
+            with self.io_lock:
+                self.Servo.uservo.set_servo_angle(sid, float(self.cmd_deg[sid]), interval=500)
+
+        self.get_logger().info("Initialization complete (HOLD current pose)")
 
     def node_close(self):
         pass
@@ -210,70 +230,113 @@ class Arm_control(Node):
     # Callback for new angle commands
     def set_angle_callback(self, msg):
         for i in range(len(msg.servo_id)):
-            id = msg.servo_id[i]
-            target = float(msg.target_angle[i])
+            sid = int(msg.servo_id[i])
+            val = float(msg.target_angle[i])  # degree
+            t = int(msg.time[i]) if i < len(msg.time) else 800
 
-            servo_deg = self.Servo.joint_deg_to_servo_deg(id, target)         # Mirror joint angle
-            self.target_angle[id] = int(10*servo_deg)
-            
-            if int(msg.time[i]) < 40:
-                (msg.time[i]) = 40
-            self.interval[id] = int(msg.time[i])+400
+            self.target_deg[sid] = val
+            self.seg_ms[sid] = max(t, 300)  # min 300ms
 
-        self.arm_move_by_time()
 
-    # Timer callback
-    def timer_callback(self):
-        self.publish_current_angle()
+    def control_step(self):
+        now = time.monotonic()
+        dt = now - getattr(self, "_last_ctrl_t", now)
+        self._last_ctrl_t = now
+        dt = max(0.001, min(dt, 0.05))
 
-    # Query servo angles and publish
-    def publish_current_angle(self):
-        JointState_msg = JointState()
-        JointState_msg.header.stamp = self.get_clock().now().to_msg()
-        JointState_msg.velocity = []
-        JointState_msg.effort = []
+        max_dps = [15, 15, 15, 20, 20, 25, 10]
+        tau = 0.2
+        alpha = 1.0 - math.exp(-dt / tau)
 
-        for i in range(self.Servo.SRV_NUM):
-            ang_deg = self.Servo.read_mturn_angle_deg(i)
-            if ang_deg is None:
-                continue                                          # Can be some print
-            self.current_angle[i] = ang_deg
-            JointState_msg.name.append(self.Servo.JOINT_[i])
+        for sid in self.Servo.servo_ids[:6]:
+            self.target_filt[sid] += alpha * (self.target_deg[sid] - self.target_filt[sid])
 
-            joint_deg = self.Servo.servo_deg_to_joint_deg(i, ang_deg)       # Mirror back to joint angle
-            JointState_msg.position.append(
-                self.Servo.servoangle2jointstate(
-                    servo_id=i, servo_angle=joint_deg
-                )
-            )
-        self.joint_states_publisher.publish(JointState_msg)
+            err = self.target_filt[sid] - self.cmd_deg[sid]
+            max_step = max_dps[sid] * dt
+            step = max(-max_step, min(max_step, err))
+            self.cmd_deg[sid] += step
+            self.est_angle[sid] = self.cmd_deg[sid]
 
-    # Default control mode: time-based
-    def arm_move_by_time(self):
-        acc = [0.0 for _ in range(self.Servo.SRV_NUM)]
-        for i in range(self.Servo.SRV_NUM):
-            acc[i] = int(self.interval[i]/2)
-        command_data_list = [struct.pack("<BlLHHH", i, self.target_angle[i], self.interval[i], acc[i], acc[i], 8000) for i in range(self.Servo.SRV_NUM)]
-        self.Servo.set_angle_by_interval(self.Servo.SRV_NUM, command_data_list)
 
+    def publish_joint_states(self):
+        moving = self._is_moving()
+
+        msg = JointState()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.velocity = []
+        msg.effort = []
+
+        msg.name = list(self.Servo.JOINT_)
+        msg.position = [0.0] * self.Servo.SRV_NUM
+
+        for sid in self.Servo.servo_ids:
+            if sid < 6 and moving:
+                ang = self.est_angle[sid]      # estimated (while moving)
+            else:
+                ang = self.meas_angle[sid]     # accurate (when stopped)
+            pos = self.Servo.servoangle2jointstate(sid, ang)
+            msg.position[sid] = float(pos if pos is not None else 0.0)
+
+        self.joint_states_publisher.publish(msg)
+
+
+    def send_step(self):
+        deadband_deg = 0.15
+        moving = self._is_moving()
+
+        with self.io_lock:
+            for sid in self.Servo.servo_ids[:6]:
+                cmd = float(self.cmd_deg[sid]) 
+                if abs(cmd - self.last_sent_deg[sid]) < deadband_deg:
+                    continue
+                self.Servo.uservo.set_servo_angle(sid, float(cmd), interval=self.fixed_interval_ms)
+                self.last_sent_deg[sid] = cmd
+
+            if not moving:
+                for _ in range(self.query_per_tick):
+                    self._query_one_servo_locked()
+
+    def _query_one_servo_locked(self):
+        sid = self.Servo.servo_ids[self._qid]
+        self._qid = (self._qid + 1) % len(self.Servo.servo_ids)
+
+        try:
+            ang = self.Servo.uservo.query_servo_angle(sid)
+        except Exception as e:
+            try:
+                self.Servo.uart.reset_input_buffer()
+            except Exception:
+                pass
+            self.get_logger().warn(f"query_servo_angle failed on {sid}: {e}")
+            return
+
+        if ang is not None:
+            self.meas_angle[sid] = float(ang)
+            self.est_angle[sid]  = float(ang)   # draw the estimate to the real one
+
+
+
+    def _is_moving(self):
+        for sid in self.Servo.servo_ids[:6]:
+            if abs(self.target_filt[sid] - self.cmd_deg[sid]) > 0.2:   # 0.2..0.5 deg
+                return True
+        return False
 
 
 def main(args=None):
     rclpy.init(args=args)
-    try:
-        robo_driver_node = Arm_control()
-    except Exception as e:
-        print("Driver init failed:", e)
-        traceback.print_exc()
-        return
+    node = Arm_control()
+
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
 
     try:
-        rclpy.spin(robo_driver_node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
-        robo_driver_node.node_close()
-        robo_driver_node.destroy_node()
+        node.destroy_node()
+        rclpy.shutdown()
 
 
 if __name__ == "__main__":
